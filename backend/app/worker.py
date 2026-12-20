@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.database import get_session_factory, init_db
 from app.models import (
+    AppSetting,
     ClipCandidate,
     Export,
     Project,
@@ -25,7 +26,14 @@ from app.models import (
 from app.pipeline.audio_signals import extract_all_signals, extract_wav_16k
 from app.pipeline.captions import group_words_into_cues
 from app.pipeline.clipping import detect_clips_with_gemini
-from app.pipeline.ingest import CancelledError, download_url, generate_thumbnail, probe_video
+from app.pipeline.ingest import (
+    CancelledError,
+    cleanup_partial_downloads,
+    cleanup_temp_file,
+    download_url,
+    generate_thumbnail,
+    probe_video,
+)
 from app.pipeline.render import render_clip
 from app.pipeline.transcribe import transcribe_audio
 
@@ -74,6 +82,18 @@ def _update_job(
         db.commit()
 
 
+def _load_cleanup_prefs(db: Session) -> tuple[bool, bool]:
+    """Return (auto_delete_audio_wav, auto_delete_source_when_done) from app_settings."""
+    row = db.query(AppSetting).filter(AppSetting.key == "defaults").first()
+    if not row:
+        return True, False
+    try:
+        data = json.loads(row.value_json or "{}")
+    except Exception:
+        return True, False
+    return bool(data.get("auto_delete_audio_wav", True)), bool(data.get("auto_delete_source_when_done", False))
+
+
 def _is_cancelled(job_id: str) -> bool:
     SessionLocal = get_session_factory()
     with SessionLocal() as check_db:
@@ -112,7 +132,11 @@ def _process_ingest_analyze(db: Session, job: RenderJob) -> None:
         )
         source.local_path = str(local_path)
         source.detected_platform = platform
-        if project.title in {"", "Untitled Video"} or project.title.startswith("http"):
+        if (
+            project.title in {"", "Untitled Video"}
+            or project.title.startswith("http")
+            or project.title.startswith("Importing from")
+        ):
             project.title = dl_title
         db.commit()
     else:
@@ -226,6 +250,15 @@ def _process_ingest_analyze(db: Session, job: RenderJob) -> None:
             global_word_idx += 1
     db.commit()
     _append_log(db, job, f"Saved {len(seg_dicts)} segments and {len(word_dicts)} words (lang={tx.language}).")
+
+    # Free the large temporary 16 kHz WAV right after transcription + signals are stored in SQLite
+    auto_del_wav, _ = _load_cleanup_prefs(db)
+    if auto_del_wav:
+        freed_wav = cleanup_temp_file(wav_path)
+        source.audio_path = None
+        db.commit()
+        if freed_wav > 0:
+            _append_log(db, job, f"Auto-deleted temporary audio_16k.wav ({freed_wav / (1024 * 1024):.1f} MB freed).")
 
     if cancel_check():
         raise CancelledError("Job cancelled by user.")
@@ -403,6 +436,30 @@ def _process_render_clip(db: Session, job: RenderJob) -> None:
     job.completed_at = _utcnow()
     _append_log(db, job, f"Export v{next_version} saved ({res.file_size_bytes // 1024} KB).")
 
+    # Optional space-saver: delete large raw source video once all queued renders for this project finish
+    _, auto_del_src = _load_cleanup_prefs(db)
+    if auto_del_src:
+        remaining = (
+            db.query(RenderJob)
+            .filter(
+                RenderJob.project_id == project.id,
+                RenderJob.job_type == "render_clip",
+                RenderJob.id != job.id,
+                RenderJob.status.in_(["queued", "running"]),
+            )
+            .count()
+        )
+        if remaining == 0 and source_path.exists():
+            freed_src = cleanup_temp_file(source_path)
+            src.local_path = None
+            db.commit()
+            if freed_src > 0:
+                _append_log(
+                    db,
+                    job,
+                    f"Auto-deleted source video ({freed_src / (1024 * 1024):.1f} MB freed) — rendered exports preserved.",
+                )
+
 
 def process_one_job(job_id: str) -> None:
     SessionLocal = get_session_factory()
@@ -441,6 +498,13 @@ def process_one_job(job_id: str) -> None:
                 if proj:
                     proj.status = "cancelled"
                     proj.error_message = str(exc)
+                    src_dir = get_settings().project_dir(proj.id) / "source"
+                    keep = Path(proj.source.local_path) if (proj.source_type == "upload" and proj.source and proj.source.local_path) else None
+                    freed = cleanup_partial_downloads(src_dir, keep_path=keep) + cleanup_temp_file(src_dir / "audio_16k.wav")
+                    if proj.source:
+                        proj.source.audio_path = None
+                    if freed > 0:
+                        _append_log(db, job, f"Auto-deleted {freed / (1024 * 1024):.1f} MB of temp media after cancel.")
             elif job.clip_id:
                 clip = db.query(ClipCandidate).filter(ClipCandidate.id == job.clip_id).first()
                 if clip:
@@ -459,6 +523,13 @@ def process_one_job(job_id: str) -> None:
                 if proj:
                     proj.status = "failed"
                     proj.error_message = err_msg
+                    src_dir = get_settings().project_dir(proj.id) / "source"
+                    keep = Path(proj.source.local_path) if (proj.source_type == "upload" and proj.source and proj.source.local_path) else None
+                    freed = cleanup_partial_downloads(src_dir, keep_path=keep) + cleanup_temp_file(src_dir / "audio_16k.wav")
+                    if proj.source:
+                        proj.source.audio_path = None
+                    if freed > 0:
+                        _append_log(db, job, f"Auto-deleted {freed / (1024 * 1024):.1f} MB of temp media after failure.")
             elif job.clip_id:
                 clip = db.query(ClipCandidate).filter(ClipCandidate.id == job.clip_id).first()
                 if clip:

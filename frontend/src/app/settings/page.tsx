@@ -165,6 +165,41 @@ export default function SettingsPage() {
                 </Select>
               </div>
             </div>
+
+            <div className="space-y-2.5 border-t border-white/6 pt-4">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
+                Storage &amp; Auto-Cleanup
+              </h3>
+              <label className="flex items-start gap-2.5 text-sm text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_delete_audio_wav}
+                  onChange={(e) => setSettings({ ...settings, auto_delete_audio_wav: e.target.checked })}
+                  className="mt-1 h-4 w-4 accent-amber-400"
+                />
+                <span>
+                  Auto-delete temporary <code className="text-xs text-zinc-400">audio_16k.wav</code> after transcription
+                  <span className="block text-xs text-zinc-500">
+                    Recommended — saves ~150 MB per hour of video with no impact on previews or rendering.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 text-sm text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_delete_source_when_done}
+                  onChange={(e) => setSettings({ ...settings, auto_delete_source_when_done: e.target.checked })}
+                  className="mt-1 h-4 w-4 accent-amber-400"
+                />
+                <span>
+                  Auto-delete raw source video after all queued clips finish rendering
+                  <span className="block text-xs text-zinc-500">
+                    Keeps only rendered clips, SRT/ASS files, and thumbnails. Re-editing or rendering more clips later requires re-importing the video.
+                  </span>
+                </span>
+              </label>
+            </div>
+
             <div className="pt-2">
               <Button type="submit" disabled={saving}>
                 <Save className="h-4 w-4" /> {saving ? "Saving…" : "Save Defaults"}

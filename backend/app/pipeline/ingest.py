@@ -111,6 +111,57 @@ def run_command_cancellable(
         raise
 
 
+def build_ytdlp_format_selector(max_size_bytes: int) -> str:
+    """Choose the sharpest MP4/H.264 stream that fits inside the size budget (reserving ~20% for audio)."""
+    video_budget = max(50_000_000, int(max_size_bytes * 0.80))
+    return (
+        f"bestvideo[height<=1080][vcodec^=avc][ext=mp4][filesize<={video_budget}]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=720][vcodec^=avc][ext=mp4][filesize<={video_budget}]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=720][ext=mp4][filesize<={video_budget}]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=480][vcodec^=avc][ext=mp4][filesize<={video_budget}]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=480][ext=mp4][filesize<={video_budget}]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=360][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<=1080][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/"
+        "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+    )
+
+
+def cleanup_temp_file(path: Path | None) -> int:
+    """Remove a single temporary media file safely and return bytes freed."""
+    if not path:
+        return 0
+    try:
+        if path.is_file():
+            size = path.stat().st_size
+            path.unlink()
+            return size
+    except OSError:
+        return 0
+    return 0
+
+
+def cleanup_partial_downloads(dest_dir: Path, *, keep_path: Path | None = None) -> int:
+    """Delete leftover .part, .ytdl, .temp, and unmerged yt-dlp fragments in dest_dir. Return bytes freed."""
+    freed = 0
+    if not dest_dir.is_dir():
+        return 0
+    keep_resolved = keep_path.resolve() if keep_path else None
+    temp_exts = {".part", ".ytdl", ".temp"}
+    media_exts = {".mp4", ".mov", ".webm", ".mkv", ".m4a", ".opus", ".aac"}
+    for p in list(dest_dir.glob("source*")):
+        if not p.is_file():
+            continue
+        if p.name == "source_thumb.jpg":
+            continue
+        if keep_resolved and p.resolve() == keep_resolved:
+            continue
+        is_fragment = p.name.startswith("source.f") or any(s.lower() in temp_exts for s in p.suffixes)
+        is_unmerged_media = keep_resolved is None and p.suffix.lower() in media_exts
+        if is_fragment or is_unmerged_media:
+            freed += cleanup_temp_file(p)
+    return freed
+
+
 def download_url(
     url: str,
     dest_dir: Path,
@@ -127,6 +178,11 @@ def download_url(
     safe_url = validate_video_url(url)
     platform = detect_url_source(safe_url)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale orphan fragments from any earlier failed attempt before retrying
+    stale_freed = cleanup_partial_downloads(dest_dir)
+    if stale_freed > 0 and log_fn:
+        log_fn(f"Cleaned up {stale_freed / (1024 * 1024):.1f} MB of stale partial download files.")
+
     ffmpeg_bin = require_ffmpeg()
     ffmpeg_dir = str(Path(ffmpeg_bin).parent)
 
@@ -170,12 +226,7 @@ def download_url(
         "--max-filesize",
         str(max_size_bytes),
         "-f",
-        (
-            "bestvideo[height<=1080][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080][vcodec^=avc]+bestaudio/"
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
-        ),
+        build_ytdlp_format_selector(max_size_bytes),
         "--merge-output-format",
         "mp4",
         "-o",
@@ -183,23 +234,51 @@ def download_url(
         safe_url,
     ]
     if log_fn:
-        log_fn(f"Downloading from {platform} using yt-dlp…")
+        log_fn(f"Downloading from {platform} using yt-dlp (size budget: {max_size_bytes // (1024 * 1024)} MB)…")
 
-    code, dl_out = run_command_cancellable(
-        dl_cmd,
-        cancel_check=cancel_check,
-        on_line=(lambda ln: log_fn(ln) if log_fn and "[download]" in ln else None),
-        timeout_sec=900,
-    )
+    try:
+        code, dl_out = run_command_cancellable(
+            dl_cmd,
+            cancel_check=cancel_check,
+            on_line=(lambda ln: log_fn(ln) if log_fn and "[download]" in ln else None),
+            timeout_sec=900,
+        )
+    except Exception:
+        freed = cleanup_partial_downloads(dest_dir)
+        if freed > 0 and log_fn:
+            log_fn(f"Auto-deleted {freed / (1024 * 1024):.1f} MB of partial download files.")
+        raise
+
     if code != 0:
+        freed = cleanup_partial_downloads(dest_dir)
+        if freed > 0 and log_fn:
+            log_fn(f"Auto-deleted {freed / (1024 * 1024):.1f} MB of partial download files.")
         raise RuntimeError(_friendly_ytdlp_error(dl_out))
 
+    # yt-dlp can exit 0 after aborting a video stream that hit --max-filesize while finishing audio only
+    has_part = any(dest_dir.glob("source*.part"))
+    hit_filesize_cap = "larger than max-filesize" in dl_out.lower() or "aborting" in dl_out.lower()
     candidates = [
-        p for p in dest_dir.glob("source.*") if p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
+        p
+        for p in dest_dir.glob("source.*")
+        if p.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"} and not p.name.startswith("source.f")
     ]
-    if not candidates:
-        raise RuntimeError("yt-dlp completed but no playable video file was found on disk.")
+    if not candidates or has_part:
+        freed = cleanup_partial_downloads(dest_dir)
+        freed_mb = freed / (1024 * 1024)
+        if has_part or hit_filesize_cap:
+            raise RuntimeError(
+                f"Video stream exceeded MAX_UPLOAD_MB ({max_size_bytes // (1024 * 1024)} MB) and could not finish merging. "
+                f"Auto-deleted {freed_mb:.1f} MB of partial files. Increase MAX_UPLOAD_MB in .env or try a shorter video."
+            )
+        raise RuntimeError(
+            f"yt-dlp finished without creating a playable merged video file. Auto-deleted {freed_mb:.1f} MB of temporary files."
+        )
+
     local_path = max(candidates, key=lambda p: p.stat().st_size)
+    leftover_freed = cleanup_partial_downloads(dest_dir, keep_path=local_path)
+    if leftover_freed > 0 and log_fn:
+        log_fn(f"Cleaned up {leftover_freed / (1024 * 1024):.1f} MB of temporary download fragments.")
     return local_path, title, platform
 
 

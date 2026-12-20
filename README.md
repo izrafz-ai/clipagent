@@ -6,7 +6,8 @@
 
 ## Features
 
-- **URL & File Ingest:** Paste a YouTube, Twitch VOD, or direct MP4/MOV/WebM link (via `yt-dlp` preferring H.264/MP4 for universal browser preview playback, with SSRF protection) or drag-and-drop a local video file.
+- **URL & File Ingest:** Paste a YouTube, Twitch VOD, or direct MP4/MOV/WebM link (via `yt-dlp` with budget-aware H.264/MP4 selection that fits within `MAX_UPLOAD_MB`, automatic `.part`/orphan cleanup on failure or cancel, and SSRF protection) or drag-and-drop a local video file.
+- **Storage & Auto-Cleanup:** Automatically deletes the large temporary `audio_16k.wav` right after transcription (configurable in **Settings**), plus an optional toggle to auto-delete the raw source video once all queued clips finish rendering. Deleting a project from **My Projects** removes both DB rows and stored files on disk.
 - **Local Word-Level Transcription:** `faster-whisper` (`small`, CPU `int8`, VAD filtering) extracts segments and exact word timestamps locally inside SQLite.
 - **Audio & Visual Signal Extraction:** FFmpeg computes RMS loudness energy peaks, silence/pause intervals, and scene-change timestamps.
 - **AI Clip Detection & Scoring:** Google Gemini API (`google-genai`) analyzes overlapping transcript windows + signals to return ranked, self-contained moments with **Score /100**, **Hook / Flow / Value letter grades**, verbatim opening hook, and *"Why this clip"*. Automatically snaps boundaries to sentence/word/pause edges and removes overlapping duplicates. Falls back transparently to a labeled **Heuristic Mode** when `GEMINI_API_KEY` is missing.

@@ -184,3 +184,5 @@ class AppSettingsPayload(BaseModel):
     default_caption_style: CaptionStyle = "hormozi"
     default_caption_size: int = Field(default=72, ge=36, le=120)
     default_caption_position_y: int = Field(default=280, ge=80, le=900)
+    auto_delete_audio_wav: bool = True
+    auto_delete_source_when_done: bool = False

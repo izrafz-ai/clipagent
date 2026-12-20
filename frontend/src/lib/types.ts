@@ -155,6 +155,8 @@ export interface AppSettings {
   default_caption_style: CaptionStyle;
   default_caption_size: number;
   default_caption_position_y: number;
+  auto_delete_audio_wav: boolean;
+  auto_delete_source_when_done: boolean;
 }
 
 export interface HealthInfo {
