@@ -170,7 +170,12 @@ def download_url(
         "--max-filesize",
         str(max_size_bytes),
         "-f",
-        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        (
+            "bestvideo[height<=1080][vcodec^=avc][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080][vcodec^=avc]+bestaudio/"
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+        ),
         "--merge-output-format",
         "mp4",
         "-o",

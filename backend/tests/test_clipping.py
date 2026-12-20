@@ -3,6 +3,7 @@
 from app.pipeline.clipping import (
     RawClipCandidate,
     ValidatedClip,
+    detect_clips_heuristic,
     interval_overlap_ratio,
     remove_overlapping_clips,
     score_to_grade,
@@ -95,3 +96,53 @@ def test_validate_and_rank_filters_invalid_and_sorts():
     assert len(out) == 2
     assert out[0].title == "Top Pick" and out[0].rank == 1 and out[0].hook_grade == "A+"
     assert out[1].title == "Second Best" and out[1].rank == 2
+
+
+def test_detect_clips_heuristic_returns_ranked_non_overlapping_clips():
+    sample_texts = [
+        "Why does nobody talk about the biggest mistake new founders make?",
+        "They spend six months building features before talking to a single user.",
+        "Here is the surprising truth we discovered after launching fast.",
+        "Actually listen to what customers complain about on day one!",
+        "Never guess what your market wants when real feedback is free.",
+        "That single habit saved us months of wasted engineering effort.",
+    ]
+    segments = []
+    words = []
+    t = 0.0
+    for idx in range(24):
+        txt = sample_texts[idx % len(sample_texts)]
+        toks = txt.split()
+        seg_start = t
+        for tok in toks:
+            words.append({"word": tok, "start": round(t, 2), "end": round(t + 0.42, 2)})
+            t += 0.48
+        segments.append({"index": idx, "start": round(seg_start, 2), "end": round(t, 2), "text": txt})
+        t += 0.55
+
+    signals = {
+        "energy_peaks": [{"time": 12.0, "energy": 0.9}, {"time": 55.0, "energy": 0.95}, {"time": 95.0, "energy": 0.85}],
+        "scene_changes": [15.0, 58.0, 98.0],
+        "silences": [],
+    }
+    clips = detect_clips_heuristic(
+        segments,
+        words,
+        signals,
+        video_duration=t,
+        min_duration=15,
+        max_duration=45,
+        target_count=4,
+        platform="YouTube Shorts",
+        focus_preset="Viral moments",
+    )
+    assert len(clips) >= 2
+    assert [c.rank for c in clips] == list(range(1, len(clips) + 1))
+    scores = [c.overall_score for c in clips]
+    assert scores == sorted(scores, reverse=True)
+    for c in clips:
+        assert 15.0 <= c.duration_sec <= 45.0
+        assert c.hook_grade and c.flow_grade and c.value_grade
+    for i in range(len(clips)):
+        for j in range(i + 1, len(clips)):
+            assert interval_overlap_ratio(clips[i].start_time, clips[i].end_time, clips[j].start_time, clips[j].end_time) <= 0.45

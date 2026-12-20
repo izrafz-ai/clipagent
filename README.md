@@ -6,13 +6,13 @@
 
 ## Features
 
-- **URL & File Ingest:** Paste a YouTube, Twitch VOD, or direct MP4/MOV/WebM link (via `yt-dlp`, with SSRF protection) or drag-and-drop a local video file.
+- **URL & File Ingest:** Paste a YouTube, Twitch VOD, or direct MP4/MOV/WebM link (via `yt-dlp` preferring H.264/MP4 for universal browser preview playback, with SSRF protection) or drag-and-drop a local video file.
 - **Local Word-Level Transcription:** `faster-whisper` (`small`, CPU `int8`, VAD filtering) extracts segments and exact word timestamps locally inside SQLite.
 - **Audio & Visual Signal Extraction:** FFmpeg computes RMS loudness energy peaks, silence/pause intervals, and scene-change timestamps.
 - **AI Clip Detection & Scoring:** Google Gemini API (`google-genai`) analyzes overlapping transcript windows + signals to return ranked, self-contained moments with **Score /100**, **Hook / Flow / Value letter grades**, verbatim opening hook, and *"Why this clip"*. Automatically snaps boundaries to sentence/word/pause edges and removes overlapping duplicates. Falls back transparently to a labeled **Heuristic Mode** when `GEMINI_API_KEY` is missing.
 - **Clip Picker & Preview:** Sort by Score, Hook, or Timestamp; preview any segment directly from the source video via HTTP Range streaming (`206 Partial Content`).
 - **Selective 1080×1920 Rendering:** Only selected clips render sequentially in a SQLite-polling Python worker (no Redis required). Exports **captioned MP4**, **clean MP4**, **ASS**, **SRT**, and **ZIP** bundles with loudness normalization (`loudnorm`) and `faststart`.
-- **Framing Modes:** **Smart Crop** (OpenCV face tracking + smoothed EMA crop trajectory with Center Crop fallback), **Center Crop**, and **Blur Fit**.
+- **Framing Modes:** **Smart Crop** (bundled OpenCV YuNet ONNX face detector + multi-face active-speaker mouth-motion tracking with hysteresis, Haar cascade fallback, and smoothed EMA crop trajectory falling back to Center Crop when no face is found), **Center Crop**, and **Blur Fit**.
 - **Animated Captions:** 3–5 word cues in **Hormozi** (bold uppercase + yellow active word highlight), **Minimal White**, and **Karaoke** (`\kf` progressive fill).
 - **Clip Editor & Persistence:** 9:16 preview with synced caption overlay, trim sliders/inputs, editable timestamped captions, style/size/vertical offset controls, title/description/hashtags copy buttons, and **versioned re-renders** (`v2`, `v3`, …).
 
@@ -100,11 +100,14 @@ pip install -U yt-dlp
 cd backend
 pytest -v
 
-# Frontend type check & production build
+# Frontend type check, lint & production build
 cd ../frontend
 npm run typecheck
+npm run lint
 npm run build
 ```
+
+A ready-to-enable GitHub Actions workflow template lives at [`docs/ci-workflow.yml`](docs/ci-workflow.yml); copy it to `.github/workflows/ci.yml` to run backend `pytest` and frontend checks automatically on push/PR.
 
 ---
 

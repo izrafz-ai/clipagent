@@ -1,20 +1,96 @@
-"""Framing modes: Smart Crop (OpenCV face tracking + smoothed trajectory), Center Crop, and Blur Fit."""
+"""Framing modes: Smart Crop (YuNet ONNX + multi-face active-speaker tracking, Haar fallback), Center Crop, and Blur Fit."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+DEFAULT_YUNET_MODEL_PATH = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
+
+FaceBox = tuple[int, int, int, int, float]  # (x, y, w, h, confidence)
+
 
 class FaceDetector(Protocol):
-    """Protocol allowing OpenCV or MediaPipe face detection to be swapped cleanly."""
+    """Protocol allowing YuNet, Haar, or MediaPipe face detectors to be swapped cleanly."""
+
+    def detect_faces(self, frame_bgr) -> list[FaceBox]:
+        ...
 
     def detect_primary_face_center_x(self, frame_bgr) -> float | None:
         ...
 
 
+class YuNetFaceDetector:
+    """Fast CPU-friendly OpenCV YuNet ONNX face detector (models/face_detection_yunet_2023mar.onnx)."""
+
+    name = "yunet"
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        *,
+        score_threshold: float = 0.65,
+        nms_threshold: float = 0.3,
+        top_k: int = 5000,
+    ) -> None:
+        import cv2
+
+        path = Path(model_path or DEFAULT_YUNET_MODEL_PATH)
+        if not path.is_file():
+            raise FileNotFoundError(f"YuNet ONNX model not found at {path}")
+        if not hasattr(cv2, "FaceDetectorYN"):
+            raise RuntimeError("Installed OpenCV build does not expose cv2.FaceDetectorYN")
+
+        self._cv2 = cv2
+        self._model_path = path
+        self._detector = cv2.FaceDetectorYN.create(
+            str(path),
+            "",
+            (320, 320),
+            float(score_threshold),
+            float(nms_threshold),
+            int(top_k),
+        )
+        self._input_size = (320, 320)
+
+    def detect_faces(self, frame_bgr) -> list[FaceBox]:
+        h, w = frame_bgr.shape[:2]
+        if w <= 0 or h <= 0:
+            return []
+        if self._input_size != (w, h):
+            self._detector.setInputSize((w, h))
+            self._input_size = (w, h)
+        _, raw_faces = self._detector.detect(frame_bgr)
+        if raw_faces is None or len(raw_faces) == 0:
+            return []
+
+        boxes: list[FaceBox] = []
+        for row in raw_faces:
+            fx = max(0, int(round(float(row[0]))))
+            fy = max(0, int(round(float(row[1]))))
+            fw = int(round(float(row[2])))
+            fh = int(round(float(row[3])))
+            score = float(row[14]) if len(row) > 14 else 1.0
+            fw = min(fw, w - fx)
+            fh = min(fh, h - fy)
+            if fw >= 18 and fh >= 18:
+                boxes.append((fx, fy, fw, fh, score))
+        boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+        return boxes
+
+    def detect_primary_face_center_x(self, frame_bgr) -> float | None:
+        faces = self.detect_faces(frame_bgr)
+        if not faces:
+            return None
+        x, _, fw, _, _ = faces[0]
+        return float(x + fw / 2.0) / float(frame_bgr.shape[1])
+
+
 class OpenCVHaarFaceDetector:
-    """CPU-friendly OpenCV Haar cascade face detector (zero external model download)."""
+    """CPU-friendly OpenCV Haar cascade fallback (zero external model file required)."""
+
+    name = "haar"
 
     def __init__(self) -> None:
         import cv2
@@ -23,20 +99,216 @@ class OpenCVHaarFaceDetector:
         self._cascade = cv2.CascadeClassifier(cascade_path)
         self._cv2 = cv2
 
-    def detect_primary_face_center_x(self, frame_bgr) -> float | None:
+    def detect_faces(self, frame_bgr) -> list[FaceBox]:
         cv2 = self._cv2
+        h, w = frame_bgr.shape[:2]
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         faces = self._cascade.detectMultiScale(
             gray,
             scaleFactor=1.15,
             minNeighbors=5,
-            minSize=(max(36, gray.shape[1] // 18), max(36, gray.shape[0] // 12)),
+            minSize=(max(36, w // 18), max(36, h // 12)),
         )
         if len(faces) == 0:
+            return []
+        boxes = [(int(x), int(y), int(fw), int(fh), 1.0) for x, y, fw, fh in faces]
+        boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+        return boxes
+
+    def detect_primary_face_center_x(self, frame_bgr) -> float | None:
+        faces = self.detect_faces(frame_bgr)
+        if not faces:
             return None
-        # Pick the largest visible face (primary speaker)
-        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-        return float(x + w / 2.0) / float(gray.shape[1])
+        x, _, fw, _, _ = faces[0]
+        return float(x + fw / 2.0) / float(frame_bgr.shape[1])
+
+
+def create_default_face_detector(model_path: Path | None = None) -> FaceDetector:
+    """Prefer YuNet ONNX face detector; fall back cleanly to OpenCV Haar if unavailable."""
+    try:
+        return YuNetFaceDetector(model_path=model_path)
+    except Exception:
+        return OpenCVHaarFaceDetector()
+
+
+@dataclass
+class _SpeakerTrack:
+    track_id: int
+    norm_cx: float
+    area: int
+    last_seen_idx: int
+    prev_mouth_patch: object | None = None
+    motion_ema: float = 0.0
+
+
+def extract_mouth_patch(frame_bgr, box: FaceBox):
+    """Extract normalized grayscale lower-35% mouth region resized to 40x20 for motion energy."""
+    import cv2
+
+    frame_h, frame_w = frame_bgr.shape[:2]
+    x, y, w, h, _ = box
+    mx0 = max(0, min(frame_w - 1, x + int(round(w * 0.12))))
+    mx1 = max(mx0 + 1, min(frame_w, x + int(round(w * 0.88))))
+    my0 = max(0, min(frame_h - 1, y + int(round(h * 0.65))))
+    my1 = max(my0 + 1, min(frame_h, y + h))
+    crop = frame_bgr[my0:my1, mx0:mx1]
+    if crop.size == 0:
+        return None
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    return cv2.resize(gray, (40, 20), interpolation=cv2.INTER_AREA)
+
+
+class ActiveSpeakerTracker:
+    """Tracks faces across sampled frames and picks the active speaker via mouth-region motion + hysteresis."""
+
+    def __init__(
+        self,
+        *,
+        match_distance: float = 0.14,
+        min_relative_area: float = 0.18,
+        switch_ratio: float = 1.35,
+        min_switch_motion: float = 0.015,
+        confirm_samples: int = 2,
+        motion_alpha: float = 0.5,
+        max_stale_samples: int = 4,
+    ) -> None:
+        self._match_distance = match_distance
+        self._min_relative_area = min_relative_area
+        self._switch_ratio = switch_ratio
+        self._min_switch_motion = min_switch_motion
+        self._confirm_samples = confirm_samples
+        self._motion_alpha = motion_alpha
+        self._max_stale_samples = max_stale_samples
+
+        self._next_id = 1
+        self._tracks: dict[int, _SpeakerTrack] = {}
+        self.active_track_id: int | None = None
+        self._pending_track_id: int | None = None
+        self._pending_count: int = 0
+        self.saw_multi_face: bool = False
+
+    def _compute_motion(self, prev_patch, cur_patch) -> float:
+        import numpy as np
+
+        if prev_patch is None or cur_patch is None:
+            return 0.0
+        diff = np.abs(cur_patch.astype(np.float32) - prev_patch.astype(np.float32))
+        return float(np.mean(diff) / 255.0)
+
+    def update(self, frame_idx: int, frame_bgr, raw_boxes: list[FaceBox]) -> float | None:
+        """Update tracks with current frame detections and return active speaker normalized center X."""
+        if not raw_boxes:
+            self._prune(frame_idx)
+            return None
+
+        frame_w = max(1, int(frame_bgr.shape[1]))
+        largest_area = max(b[2] * b[3] for b in raw_boxes)
+        boxes = [b for b in raw_boxes if (b[2] * b[3]) >= self._min_relative_area * largest_area]
+        if not boxes:
+            boxes = [raw_boxes[0]]
+
+        if len(boxes) >= 2:
+            self.saw_multi_face = True
+
+        # Greedy one-to-one horizontal proximity match
+        unmatched_tracks = set(self._tracks.keys())
+        visible_ids: list[int] = []
+
+        for box in boxes:
+            x, _, bw, bh, _ = box
+            norm_cx = float(x + bw / 2.0) / float(frame_w)
+            area = bw * bh
+            patch = extract_mouth_patch(frame_bgr, box)
+
+            best_tid: int | None = None
+            best_dist = self._match_distance
+            for tid in unmatched_tracks:
+                dist = abs(norm_cx - self._tracks[tid].norm_cx)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_tid = tid
+
+            if best_tid is not None:
+                unmatched_tracks.remove(best_tid)
+                tr = self._tracks[best_tid]
+                raw_motion = self._compute_motion(tr.prev_mouth_patch, patch)
+                tr.motion_ema = (1.0 - self._motion_alpha) * tr.motion_ema + self._motion_alpha * raw_motion
+                tr.norm_cx = norm_cx
+                tr.area = area
+                tr.last_seen_idx = frame_idx
+                tr.prev_mouth_patch = patch
+                visible_ids.append(best_tid)
+            else:
+                tid = self._next_id
+                self._next_id += 1
+                self._tracks[tid] = _SpeakerTrack(
+                    track_id=tid,
+                    norm_cx=norm_cx,
+                    area=area,
+                    last_seen_idx=frame_idx,
+                    prev_mouth_patch=patch,
+                    motion_ema=0.0,
+                )
+                visible_ids.append(tid)
+
+        self._prune(frame_idx)
+
+        if len(visible_ids) == 1:
+            only_id = visible_ids[0]
+            self.active_track_id = only_id
+            self._pending_track_id = None
+            self._pending_count = 0
+            return self._tracks[only_id].norm_cx
+
+        # Multi-face active-speaker selection with hysteresis
+        if self.active_track_id not in visible_ids:
+            chosen_id = max(
+                visible_ids,
+                key=lambda tid: (self._tracks[tid].motion_ema, self._tracks[tid].area),
+            )
+            self.active_track_id = chosen_id
+            self._pending_track_id = None
+            self._pending_count = 0
+            return self._tracks[chosen_id].norm_cx
+
+        current = self._tracks[self.active_track_id]
+        others = [tid for tid in visible_ids if tid != self.active_track_id]
+        best_other_id = max(
+            others,
+            key=lambda tid: (self._tracks[tid].motion_ema, self._tracks[tid].area),
+        )
+        best_other = self._tracks[best_other_id]
+        threshold = max(self._min_switch_motion, current.motion_ema * self._switch_ratio)
+
+        if best_other.motion_ema > threshold:
+            if self._pending_track_id == best_other_id:
+                self._pending_count += 1
+            else:
+                self._pending_track_id = best_other_id
+                self._pending_count = 1
+            if self._pending_count >= self._confirm_samples:
+                self.active_track_id = best_other_id
+                self._pending_track_id = None
+                self._pending_count = 0
+        else:
+            self._pending_track_id = None
+            self._pending_count = 0
+
+        return self._tracks[self.active_track_id].norm_cx
+
+    def _prune(self, frame_idx: int) -> None:
+        stale = [
+            tid
+            for tid, tr in self._tracks.items()
+            if (frame_idx - tr.last_seen_idx) > self._max_stale_samples
+        ]
+        for tid in stale:
+            del self._tracks[tid]
+            if self.active_track_id == tid:
+                self.active_track_id = None
+            if self._pending_track_id == tid:
+                self._pending_track_id = None
+                self._pending_count = 0
 
 
 def smooth_positions(values: list[float], alpha: float = 0.25, deadzone: float = 0.03) -> list[float]:
@@ -58,16 +330,19 @@ def compute_smart_crop_keyframes(
     start_sec: float,
     end_sec: float,
     *,
-    sample_fps: float = 1.5,
+    sample_fps: float = 2.0,
     detector: FaceDetector | None = None,
 ) -> list[tuple[float, float]]:
     """Sample frames inside [start_sec, end_sec] and return smoothed (rel_time_sec, norm_center_x) keyframes.
 
+    Uses YuNet ONNX + multi-face active-speaker tracking by default, with Haar fallback.
     Returns empty list when no face is found so renderer cleanly falls back to Center Crop.
     """
     import cv2
 
-    det = detector or OpenCVHaarFaceDetector()
+    det = detector or create_default_face_detector()
+    tracker = ActiveSpeakerTracker()
+    use_multi_face = hasattr(det, "detect_faces")
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         return []
@@ -76,6 +351,7 @@ def compute_smart_crop_keyframes(
     duration = max(0.5, end_sec - start_sec)
     step = 1.0 / max(0.5, sample_fps)
     t = 0.0
+    frame_idx = 0
     try:
         while t <= duration and len(raw_samples) < 120:
             cap.set(cv2.CAP_PROP_POS_MSEC, (start_sec + t) * 1000.0)
@@ -87,9 +363,14 @@ def compute_smart_crop_keyframes(
             if w > 640:
                 scale = 640.0 / w
                 frame = cv2.resize(frame, (640, max(1, int(h * scale))))
-            cx = det.detect_primary_face_center_x(frame)
+            if use_multi_face:
+                boxes = det.detect_faces(frame)
+                cx = tracker.update(frame_idx, frame, boxes)
+            else:
+                cx = det.detect_primary_face_center_x(frame)
             raw_samples.append((round(t, 2), cx))
             t += step
+            frame_idx += 1
     finally:
         cap.release()
 
@@ -105,8 +386,9 @@ def compute_smart_crop_keyframes(
     last_good = median_cx
     for _, cx in raw_samples:
         if cx is not None:
-            # Outlier clamp so stray background detections don't whip-pan the camera
-            if abs(cx - last_good) > 0.35 and len(detected) >= 3:
+            # Single-face outlier clamp prevents stray background detections from whip-panning.
+            # Multi-face active-speaker switches are already gated by hysteresis inside ActiveSpeakerTracker.
+            if not tracker.saw_multi_face and abs(cx - last_good) > 0.35 and len(detected) >= 3:
                 filled.append(last_good)
             else:
                 last_good = cx
@@ -114,7 +396,10 @@ def compute_smart_crop_keyframes(
         else:
             filled.append(last_good)
 
-    smoothed = smooth_positions(filled, alpha=0.22, deadzone=0.035)
+    if tracker.saw_multi_face:
+        smoothed = smooth_positions(filled, alpha=0.28, deadzone=0.03)
+    else:
+        smoothed = smooth_positions(filled, alpha=0.22, deadzone=0.035)
     # Emit compact keyframe list (max ~10 keyframes) for clean FFmpeg expression
     raw_pairs = [(raw_samples[i][0], round(smoothed[i], 4)) for i in range(len(raw_samples))]
     if len(raw_pairs) <= 10:
